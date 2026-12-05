@@ -1,8 +1,15 @@
 import axios from 'axios';
 
+// Normalizes VITE_API_URL so both https://host and https://host/api work cleanly
+function resolveApiBaseUrl() {
+  const raw = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return '/api';
+  return raw.endsWith('/api') ? raw : `${raw}/api`;
+}
+
 // Shared Axios instance pointing to the backend API (proxied by Vite in dev)
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || '/api',
+  baseURL: resolveApiBaseUrl(),
 });
 
 // Uploads a PDF CV file and returns extracted skills, interests, and text preview
