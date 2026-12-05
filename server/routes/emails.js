@@ -28,6 +28,12 @@ function resolveSafeRecipient(user, founderDomain, fallbackEtherealUser) {
   return candidate;
 }
 
+const SMTP_TIMEOUTS = {
+  connectionTimeout: 8000,
+  greetingTimeout: 8000,
+  socketTimeout: 10000,
+};
+
 // Creates a Nodemailer transporter using Ethereal by default or Gmail App Password when configured
 async function createMailTransport() {
   const mode = (process.env.SMTP_MODE || 'ethereal').trim().toLowerCase();
@@ -35,6 +41,7 @@ async function createMailTransport() {
   if (mode === 'gmail' && process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD) {
     const transporter = nodemailer.createTransport({
       service: 'gmail',
+      ...SMTP_TIMEOUTS,
       auth: {
         user: process.env.GMAIL_USER,
         pass: process.env.GMAIL_APP_PASSWORD,
@@ -48,6 +55,7 @@ async function createMailTransport() {
     host: testAccount.smtp.host,
     port: testAccount.smtp.port,
     secure: testAccount.smtp.secure,
+    ...SMTP_TIMEOUTS,
     auth: {
       user: testAccount.user,
       pass: testAccount.pass,
@@ -55,6 +63,29 @@ async function createMailTransport() {
   });
 
   return { transporter, mode: 'ethereal', fromAddress: testAccount.user };
+}
+
+// Sends via Resend's HTTPS API (port 443) for hosts like Render Free Tier that block outbound SMTP
+async function sendViaResend({ to, subject, text }) {
+  const apiKey = (process.env.RESEND_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('RESEND_API_KEY is required when SMTP_MODE=resend.');
+  }
+
+  const from = (process.env.RESEND_FROM || 'ReachOut <onboarding@resend.dev>').trim();
+  const response = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ from, to: [to], subject, text }),
+  });
+
+  if (!response.ok) {
+    const details = await response.text();
+    throw new Error(`Resend API error (${response.status}): ${details}`);
+  }
 }
 
 // Generates a personalized email draft from verified overlaps and saves/updates a Drafted outreach entry
@@ -132,18 +163,49 @@ router.post('/send', async (req, res, next) => {
       return res.status(404).json({ error: 'User or founder not found.' });
     }
 
-    const { transporter, mode, fromAddress } = await createMailTransport();
-    const safeRecipient = resolveSafeRecipient(user, founder.domain, fromAddress);
+    const requestedMode = (process.env.SMTP_MODE || 'ethereal').trim().toLowerCase();
+    const mailSubject = `[ReachOut Test -> ${founder.name} @ ${founder.company}] ${subject}`;
+    const formatMailText = (recipient) =>
+      `${body}\n\n---\nReachOut Safety Notice: Sent only to your own address (${recipient}).\nTarget founder (unverified guess): ${guessedFounderEmail || 'N/A'}`;
 
-    const info = await transporter.sendMail({
-      from: `"ReachOut Student Practice" <${fromAddress}>`,
-      to: safeRecipient,
-      subject: `[ReachOut Test -> ${founder.name} @ ${founder.company}] ${subject}`,
-      text: `${body}\n\n---\nReachOut Safety Notice: Sent only to your own address (${safeRecipient}).\nTarget founder (unverified guess): ${guessedFounderEmail || 'N/A'}`,
-    });
+    let mode = requestedMode;
+    let safeRecipient;
+    let previewUrl = '';
+    let message;
 
-    const previewUrl =
-      mode === 'ethereal' ? nodemailer.getTestMessageUrl(info) || '' : '';
+    if (requestedMode === 'demo') {
+      safeRecipient = resolveSafeRecipient(user, founder.domain, 'demo@reachout.local');
+      message = `Practice send logged in demo mode for ${safeRecipient} (no SMTP email dispatched).`;
+    } else if (requestedMode === 'resend') {
+      safeRecipient = resolveSafeRecipient(user, founder.domain, '');
+      await sendViaResend({ to: safeRecipient, subject: mailSubject, text: formatMailText(safeRecipient) });
+      message = `Test email sent safely to your own inbox (${safeRecipient}) via Resend.`;
+    } else {
+      const transport = await createMailTransport();
+      mode = transport.mode;
+      safeRecipient = resolveSafeRecipient(user, founder.domain, transport.fromAddress);
+
+      try {
+        const info = await transport.transporter.sendMail({
+          from: `"ReachOut Student Practice" <${transport.fromAddress}>`,
+          to: safeRecipient,
+          subject: mailSubject,
+          text: formatMailText(safeRecipient),
+        });
+        previewUrl = mode === 'ethereal' ? nodemailer.getTestMessageUrl(info) || '' : '';
+        message = `Test email sent safely to your own inbox (${safeRecipient}).`;
+      } catch (smtpErr) {
+        const msg = smtpErr.message || '';
+        if (/timeout|ETIMEDOUT|ECONNREFUSED|ESOCKET/i.test(msg)) {
+          const err = new Error(
+            'SMTP connection timed out. Render free tier blocks outbound SMTP ports (25/465/587); set SMTP_MODE=resend with RESEND_API_KEY (HTTPS) or SMTP_MODE=demo in Render Environment.'
+          );
+          err.status = 504;
+          throw err;
+        }
+        throw smtpErr;
+      }
+    }
 
     let outreach = outreachId ? await Outreach.findById(outreachId) : null;
     if (!outreach) {
@@ -174,7 +236,7 @@ router.post('/send', async (req, res, next) => {
     }
 
     return res.json({
-      message: `Test email sent safely to your own inbox (${safeRecipient}).`,
+      message,
       mode,
       sentToEmail: safeRecipient,
       previewUrl,
